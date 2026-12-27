@@ -1,0 +1,211 @@
+# Build and test log4j 1.2.17 the way its pom.xml does: Maven drives the
+# compile, the bundle jar and the test phase, where maven-antrun runs the Ant
+# regression suite (tests/build.xml target runAll). Upstream has no CI of its
+# own; this workflow was authored for the sealed build.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated tests/build.xml target names (e.g. 'Core SocketServer'); empty runs the full runAll suite"
+        required: false
+        default: ''
+
+env:
+  # JDK 7 clients only offer TLSv1 by default; Maven Central requires TLS 1.2.
+  MAVEN_OPTS: -Dhttps.protocols=TLSv1.2 -Xmx1g
+  MAVEN_VERSION: 3.6.3
+  ANT_VERSION: 1.9.16
+  ZULU7_LINUX: zulu7.56.0.11-ca-jdk7.0.352-linux_x64.tar.gz
+  ZULU7_WINDOWS: zulu7.56.0.11-ca-jdk7.0.352-win_x64.zip
+
+jobs:
+  linux:
+    name: Build and test (Linux, JDK 7)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # actions/setup-java no longer serves Zulu 7, so fetch Azul's archive and install it as a jdkfile.
+      - name: Cache JDK 7 archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/jdk-archive
+          key: jdk-${{ runner.os }}-${{ runner.arch }}-${{ env.ZULU7_LINUX }}
+
+      - name: Download Zulu JDK 7
+        run: |
+          mkdir -p "$RUNNER_TEMP/jdk-archive"
+          [ -f "$RUNNER_TEMP/jdk-archive/$ZULU7_LINUX" ] || curl -fsSL -o "$RUNNER_TEMP/jdk-archive/$ZULU7_LINUX" "https://cdn.azul.com/zulu/bin/$ZULU7_LINUX"
+
+      - name: Set up JDK 7
+        uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ runner.temp }}/jdk-archive/${{ env.ZULU7_LINUX }}
+          java-version: '7.0.352'
+          architecture: x64
+          cache: maven
+
+      - name: Cache Maven and Ant distributions
+        uses: actions/cache@v4
+        with:
+          path: ~/tools
+          key: tools-${{ runner.os }}-${{ runner.arch }}-maven-${{ env.MAVEN_VERSION }}-ant-${{ env.ANT_VERSION }}
+
+      - name: Install Maven and Ant (last releases that run on JDK 7)
+        run: |
+          mkdir -p ~/tools && cd ~/tools
+          [ -d apache-maven-$MAVEN_VERSION ] || curl -fsSL https://archive.apache.org/dist/maven/maven-3/$MAVEN_VERSION/binaries/apache-maven-$MAVEN_VERSION-bin.tar.gz | tar xz
+          [ -d apache-ant-$ANT_VERSION ] || curl -fsSL https://archive.apache.org/dist/ant/binaries/apache-ant-$ANT_VERSION-bin.tar.gz | tar xz
+          echo "$HOME/tools/apache-maven-$MAVEN_VERSION/bin" >> "$GITHUB_PATH"
+          echo "$HOME/tools/apache-ant-$ANT_VERSION/bin" >> "$GITHUB_PATH"
+          echo "ANT_HOME=$HOME/tools/apache-ant-$ANT_VERSION" >> "$GITHUB_ENV"
+
+      - name: Route the retired java.net repository to Maven Central
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>java-net-to-central</id>
+                <mirrorOf>maven2-repository.dev.java.net</mirrorOf>
+                <url>https://repo1.maven.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+          mvn -v
+          ant -version
+
+      - name: Build and test
+        run: |
+          set -o pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -Dmaven.site.skip=true test-compile 2>&1 | tee build.log
+            ant -f tests/build.xml -Dlog4j.jar="$PWD/target/classes" -Dm2_repo="$HOME/.m2/repository" \
+              -Dproject.lib.home="$PWD/target" ${{ inputs.test-filter }} 2>&1 | tee -a build.log
+            mvn -B -Dmaven.site.skip=true test-compile org.apache.felix:maven-bundle-plugin:2.1.0:bundle 2>&1 | tee -a build.log
+          else
+            mvn -B -Dmaven.site.skip=true verify 2>&1 | tee build.log
+          fi
+
+      - name: Test summary
+        if: always()
+        run: |
+          echo "================ JUnit results (tests/build.xml) ================"
+          awk '
+            /\[junit\] Running / { name=$0; sub(/.*\[junit\] Running /, "", name); want=1; next }
+            want && /\[junit\] Tests run:/ {
+              l=$0; sub(/.*Tests run: /, "", l); split(l, a, /, /)
+              f=a[2]; sub(/Failures: /, "", f); e=a[3]; sub(/Errors: /, "", e)
+              printf "SUITE %-55s run=%d failures=%d errors=%d\n", name, a[1], f, e
+              suites++; run+=a[1]; fail+=f; err+=e; want=0
+            }
+            END {
+              printf "TOTAL: %d suites, %d tests run, %d passed, %d failures, %d errors\n", suites, run, run-fail-err, fail, err
+            }' build.log
+          echo "Skipped tests (JUnit 3.8 has no skip mechanism; excluded in source):"
+          echo "  SKIPPED org.apache.log4j.varia.ErrorHandlerTestCase.test2 - order-dependent upstream test: PropertyConfigurator leaves FallbackErrorHandler without a backup appender, so it only passed by reading output/temp left by test1"
+          echo "Not run on this leg: tests/build.xml target NTEventLogAppender (if=\"is-windows\", needs the Windows Event Log) - it runs in the Windows job."
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
+
+  windows:
+    name: NTEventLogAppender test (Windows, JDK 7)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    if: inputs.test-filter == '' || contains(inputs.test-filter, 'NTEventLogAppender')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JDK 7 archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/jdk-archive
+          key: jdk-${{ runner.os }}-${{ runner.arch }}-${{ env.ZULU7_WINDOWS }}
+
+      - name: Download Zulu JDK 7
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/jdk-archive"
+          [ -f "$RUNNER_TEMP/jdk-archive/$ZULU7_WINDOWS" ] || curl -fsSL -o "$RUNNER_TEMP/jdk-archive/$ZULU7_WINDOWS" "https://cdn.azul.com/zulu/bin/$ZULU7_WINDOWS"
+
+      - name: Set up JDK 7
+        uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ runner.temp }}/jdk-archive/${{ env.ZULU7_WINDOWS }}
+          java-version: '7.0.352'
+          architecture: x64
+          cache: maven
+
+      - name: Cache Maven and Ant distributions
+        uses: actions/cache@v4
+        with:
+          path: ~/tools
+          key: tools-${{ runner.os }}-${{ runner.arch }}-maven-${{ env.MAVEN_VERSION }}-ant-${{ env.ANT_VERSION }}
+
+      - name: Install Maven and Ant (last releases that run on JDK 7)
+        shell: pwsh
+        run: |
+          $tools = Join-Path $HOME 'tools'
+          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+          if (-not (Test-Path "$tools\apache-maven-$env:MAVEN_VERSION")) {
+            Invoke-WebRequest "https://archive.apache.org/dist/maven/maven-3/$env:MAVEN_VERSION/binaries/apache-maven-$env:MAVEN_VERSION-bin.zip" -OutFile "$tools\maven.zip"
+            Expand-Archive "$tools\maven.zip" -DestinationPath $tools
+            Remove-Item "$tools\maven.zip"
+          }
+          if (-not (Test-Path "$tools\apache-ant-$env:ANT_VERSION")) {
+            Invoke-WebRequest "https://archive.apache.org/dist/ant/binaries/apache-ant-$env:ANT_VERSION-bin.zip" -OutFile "$tools\ant.zip"
+            Expand-Archive "$tools\ant.zip" -DestinationPath $tools
+            Remove-Item "$tools\ant.zip"
+          }
+          "$tools\apache-maven-$env:MAVEN_VERSION\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "$tools\apache-ant-$env:ANT_VERSION\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "ANT_HOME=$tools\apache-ant-$env:ANT_VERSION" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Route the retired java.net repository to Maven Central
+        shell: bash
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>java-net-to-central</id>
+                <mirrorOf>maven2-repository.dev.java.net</mirrorOf>
+                <url>https://repo1.maven.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+      - name: Compile classes
+        shell: pwsh
+        run: |
+          mvn -v
+          mvn -B "-Dmaven.site.skip=true" test-compile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run NTEventLogAppender test target
+        shell: pwsh
+        run: |
+          # The release ships the prebuilt 64-bit JNI library at the repo root;
+          # the junit fork runs in target/, which is on java.library.path ('.').
+          Copy-Item NTEventLogAppender.amd64.dll target\
+          ant -f tests\build.xml "-Dlog4j.jar=$PWD\target\classes" "-Dm2_repo=$HOME\.m2\repository" "-Dproject.lib.home=$PWD\target" NTEventLogAppender 2>&1 | Tee-Object -FilePath ntevent.log
+          $rc = $LASTEXITCODE
+          Write-Output "================ JUnit results (Windows) ================"
+          Write-Output "This leg runs only the Windows-only tests/build.xml target NTEventLogAppender; the full runAll suite runs on the Linux leg."
+          Select-String -Path ntevent.log -Pattern '\[junit\] (Running|Tests run:)' | ForEach-Object { $_.Line }
+          if (-not (Select-String -Path ntevent.log -Pattern 'Running org.apache.log4j.nt.NTEventLogAppenderTest' -Quiet)) { Write-Output 'NTEventLogAppenderTest did not run'; exit 1 }
+          exit $rc
